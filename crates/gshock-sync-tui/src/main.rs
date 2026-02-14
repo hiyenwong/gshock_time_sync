@@ -17,8 +17,8 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use gshock_sync_core::{
-    envelope_from_symbol, frame_progress, BpcEncoder, HarmonicSquareGenerator, JjyEncoder,
-    Protocol, SyncEngine, WwvbEncoder,
+    envelope_from_symbol, frame_progress, symbol_duty_cycle, BpcEncoder, HarmonicSquareGenerator,
+    JjyEncoder, Protocol, SyncEngine, WwvbEncoder,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -433,7 +433,7 @@ where
                 Protocol::Wwvb => wwvb.pulse_at(tx_time_utc),
             };
 
-            let envelope = envelope_from_symbol(symbol, tx_time_utc);
+            let envelope = envelope_from_symbol(runtime.protocol, symbol, tx_time_utc);
             let sample_value = generator.next_sample(envelope);
 
             for frame in output.chunks_mut(channels) {
@@ -450,7 +450,7 @@ where
                 guard.virtual_tz_hours = runtime.virtual_tz_hours;
                 guard.now_utc = now_utc;
                 guard.tx_time_utc = tx_time_utc;
-                guard.duty_cycle = symbol.duty_cycle();
+                guard.duty_cycle = symbol_duty_cycle(runtime.protocol, symbol);
                 guard.sample_rate_hz = sample_rate_hz;
                 guard.base_frequency_hz = generator.base_frequency_hz();
             }
