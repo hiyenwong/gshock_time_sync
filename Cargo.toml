@@ -1,0 +1,24 @@
+[workspace]
+members = [
+  "crates/gshock-sync-core",
+  "crates/gshock-sync-tui",
+  "crates/gshock-sync-gui",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+authors = ["gshock-sync contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["clock"] }
+cpal = "0.16"
+strum = { version = "0.27", features = ["derive"] }
+ratatui = "0.29"
+crossterm = "0.29"
+crossbeam-channel = "0.5"
+egui = "0.33"
+eframe = "0.33"
