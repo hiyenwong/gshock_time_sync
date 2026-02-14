@@ -1,1 +1,14 @@
+# Rust build artifacts
 target/
+
+# OS / editor noise
+.DS_Store
+.idea/
+.vscode/
+
+# Local env files
+.env
+.env.*
+
+# Accidental nested repo guard
+gshock_time_sync/
