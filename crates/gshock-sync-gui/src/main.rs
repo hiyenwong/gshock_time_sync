@@ -3,10 +3,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Utc};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedStreamConfig,
@@ -14,8 +14,8 @@ use cpal::{
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
 use gshock_sync_core::{
-    envelope_from_symbol, BpcEncoder, HarmonicSquareGenerator, JjyEncoder, Protocol, SyncEngine,
-    WwvbEncoder,
+    envelope_from_symbol_at_millis, BpcEncoder, HarmonicSquareGenerator, JjyEncoder, Protocol,
+    PulseSymbol, SyncEngine, WwvbEncoder,
 };
 use strum::IntoEnumIterator;
 
@@ -65,6 +65,9 @@ struct GshockGuiApp {
     virtual_tz_hours: i32,
     status: String,
     manual_lang: UiLanguage,
+    auto_scan_enabled: bool,
+    auto_scan_step: usize,
+    auto_scan_last_tick: Instant,
     audio: Option<AudioHandle>,
 }
 
@@ -75,8 +78,11 @@ impl Default for GshockGuiApp {
             gain: 0.35,
             freq_offset_hz: 0.0,
             virtual_tz_hours: 0,
-            status: "Idle".to_string(),
+            status: "Idle (China preset: BPC, UTC+0)".to_string(),
             manual_lang: UiLanguage::ZhCn,
+            auto_scan_enabled: false,
+            auto_scan_step: 0,
+            auto_scan_last_tick: Instant::now(),
             audio: None,
         }
     }
@@ -91,6 +97,7 @@ impl Drop for GshockGuiApp {
 impl eframe::App for GshockGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut changed = false;
+        changed |= self.maybe_advance_auto_scan();
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("G-Shock Sync");
@@ -142,6 +149,32 @@ impl eframe::App for GshockGuiApp {
                     self.stop_sync();
                     self.status = "Stopped".to_string();
                 }
+            });
+            ui.horizontal(|ui| {
+                let auto_label = if self.auto_scan_enabled {
+                    "Stop Auto Scan Offset"
+                } else {
+                    "Start Auto Scan Offset"
+                };
+                let auto_fill = if self.auto_scan_enabled {
+                    egui::Color32::from_rgb(170, 70, 40)
+                } else {
+                    egui::Color32::from_rgb(40, 120, 190)
+                };
+                if ui
+                    .add_enabled(
+                        self.audio.is_some(),
+                        egui::Button::new(auto_label).fill(auto_fill),
+                    )
+                    .clicked()
+                {
+                    self.toggle_auto_scan();
+                    changed = true;
+                }
+                ui.label(format!(
+                    "Scan interval: {}s | Current scan offset: {:+.1} Hz",
+                    AUTO_SCAN_INTERVAL_SECS, self.freq_offset_hz
+                ));
             });
 
             ui.label(format!("Status: {}", self.status));
@@ -218,6 +251,7 @@ impl GshockGuiApp {
             audio.stop.store(true, Ordering::Relaxed);
             let _ = audio.join.join();
         }
+        self.auto_scan_enabled = false;
     }
 
     fn push_config(&mut self) {
@@ -232,7 +266,44 @@ impl GshockGuiApp {
             }
         }
     }
+
+    fn toggle_auto_scan(&mut self) {
+        if self.auto_scan_enabled {
+            self.auto_scan_enabled = false;
+            self.status = "Auto scan stopped".to_string();
+            return;
+        }
+        self.auto_scan_enabled = true;
+        self.auto_scan_step = 0;
+        self.auto_scan_last_tick = Instant::now();
+        self.freq_offset_hz = AUTO_SCAN_OFFSETS_HZ[self.auto_scan_step];
+        self.status = format!("Auto scan running (offset {:+.1} Hz)", self.freq_offset_hz);
+    }
+
+    fn maybe_advance_auto_scan(&mut self) -> bool {
+        if !self.auto_scan_enabled {
+            return false;
+        }
+        if self.audio.is_none() {
+            self.auto_scan_enabled = false;
+            return false;
+        }
+        if self.auto_scan_last_tick.elapsed() < Duration::from_secs(AUTO_SCAN_INTERVAL_SECS) {
+            return false;
+        }
+
+        self.auto_scan_step = (self.auto_scan_step + 1) % AUTO_SCAN_OFFSETS_HZ.len();
+        self.freq_offset_hz = AUTO_SCAN_OFFSETS_HZ[self.auto_scan_step];
+        self.auto_scan_last_tick = Instant::now();
+        self.status = format!("Auto scan running (offset {:+.1} Hz)", self.freq_offset_hz);
+        true
+    }
 }
+
+const AUTO_SCAN_INTERVAL_SECS: u64 = 25;
+const AUTO_SCAN_OFFSETS_HZ: [f32; 9] = [
+    0.0, 80.0, -80.0, 150.0, -150.0, 220.0, -220.0, 300.0, -300.0,
+];
 
 fn run_audio_thread(
     rx: Receiver<AudioCommand>,
@@ -332,6 +403,23 @@ where
         active_cfg.protocol.target_frequency_hz() + active_cfg.freq_offset_hz,
         active_cfg.gain,
     );
+    let sample_rate_f32 = sample_rate_hz as f32;
+    let now = Utc::now();
+    let mut utc_second = now.timestamp();
+    let mut sample_in_second =
+        ((now.timestamp_subsec_nanos() as f64 / 1_000_000_000.0) * sample_rate_hz as f64) as u32;
+    if sample_in_second >= sample_rate_hz {
+        sample_in_second = sample_rate_hz - 1;
+    }
+    let mut current_symbol = resolve_symbol(
+        active_cfg.protocol,
+        active_cfg.virtual_tz_hours,
+        utc_second,
+        &bpc,
+        &jjy40,
+        &jjy60,
+        &wwvb,
+    );
 
     let err_fn = |err| eprintln!("audio stream error: {err}");
 
@@ -351,26 +439,44 @@ where
                     generator.update_target_frequency(
                         active_cfg.protocol.target_frequency_hz() + active_cfg.freq_offset_hz,
                     );
+                    current_symbol = resolve_symbol(
+                        active_cfg.protocol,
+                        active_cfg.virtual_tz_hours,
+                        utc_second,
+                        &bpc,
+                        &jjy40,
+                        &jjy60,
+                        &wwvb,
+                    );
                 }
             }
 
-            let now_utc = Utc::now();
-            let tx_time_utc = now_utc + ChronoDuration::hours(active_cfg.virtual_tz_hours as i64);
-
-            let symbol = match active_cfg.protocol {
-                Protocol::Bpc => bpc.pulse_at(tx_time_utc),
-                Protocol::Jjy40 => jjy40.pulse_at(tx_time_utc),
-                Protocol::Jjy60 => jjy60.pulse_at(tx_time_utc),
-                Protocol::Wwvb => wwvb.pulse_at(tx_time_utc),
-            };
-
-            let envelope = envelope_from_symbol(symbol, tx_time_utc);
-
             for frame in output.chunks_mut(channels) {
+                if sample_in_second == 0 {
+                    current_symbol = resolve_symbol(
+                        active_cfg.protocol,
+                        active_cfg.virtual_tz_hours,
+                        utc_second,
+                        &bpc,
+                        &jjy40,
+                        &jjy60,
+                        &wwvb,
+                    );
+                }
+
+                let ms = sample_in_second as f32 * (1000.0 / sample_rate_f32);
+                let envelope =
+                    envelope_from_symbol_at_millis(active_cfg.protocol, current_symbol, ms);
                 let sample_value = generator.next_sample(envelope);
                 let value: T = T::from_sample(sample_value);
                 for sample in frame {
                     *sample = value;
+                }
+
+                sample_in_second += 1;
+                if sample_in_second >= sample_rate_hz {
+                    sample_in_second = 0;
+                    utc_second += 1;
                 }
             }
         },
@@ -379,6 +485,25 @@ where
     )?;
 
     Ok(stream)
+}
+
+fn resolve_symbol(
+    protocol: Protocol,
+    virtual_tz_hours: i32,
+    utc_second: i64,
+    bpc: &BpcEncoder,
+    jjy40: &JjyEncoder,
+    jjy60: &JjyEncoder,
+    wwvb: &WwvbEncoder,
+) -> PulseSymbol {
+    let tx_second = utc_second + (virtual_tz_hours as i64) * 3600;
+    let dt = DateTime::<Utc>::from_timestamp(tx_second, 0).unwrap_or_else(Utc::now);
+    match protocol {
+        Protocol::Bpc => bpc.pulse_at(dt),
+        Protocol::Jjy40 => jjy40.pulse_at(dt),
+        Protocol::Jjy60 => jjy60.pulse_at(dt),
+        Protocol::Wwvb => wwvb.pulse_at(dt),
+    }
 }
 
 fn main() -> Result<()> {
